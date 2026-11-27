@@ -72,6 +72,71 @@ frontend/  Next.js SPA (static export): login, agent builder, playground
 Dockerfile, docker-compose.yml   single-container build
 ```
 
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph clients["Clients"]
+    browser["Browser<br/>Next.js SPA · microphone and playback"]
+    exotel["Exotel<br/>telephony"]
+  end
+
+  subgraph app["Single application container · FastAPI"]
+    server["REST API · auth · agents<br/>Static SPA serving"]
+    ws["WebSocket routes<br/>/ws/browser · /ws/exotel"]
+    resolve["Resolve tenant and agent<br/>Build effective runtime config"]
+    adapter["Session adapter<br/>Browser PCM · Exotel μ-law"]
+
+    subgraph voice["Per-connection VoiceSession · asyncio queues"]
+      session["VoiceSession<br/>session-local task graph"]
+      audio["Inbound audio"] --> vad["Silero VAD"]
+      vad --> stt["Azure Fast Transcription"]
+      stt --> turn["Noise filter<br/>End-of-turn gate"]
+      turn --> history["Conversation history"]
+      history --> llm["Configured LLM<br/>Responses or Realtime API"]
+      llm --> text["Stream text"]
+      text --> tts["Azure Speech or ElevenLabs"]
+      tts --> output["Outbound audio"]
+      vad -. "speech onset" .-> interrupt["Barge-in handler"]
+      interrupt -. "clear playback · cancel LLM/TTS<br/>truncate unheard response" .-> history
+      interrupt -.-> output
+      llm -. "tool calls" .-> functions["Async function executor"]
+      functions -. "results" .-> history
+    end
+
+    server --> ws
+    ws --> resolve --> session --> adapter
+    adapter --> audio
+    output --> adapter
+  end
+
+  browser <-->|"HTTPS · SPA and REST"| server
+  browser <-->|"WebSocket · PCM and control"| ws
+  exotel <-->|"WebSocket · media events and μ-law"| ws
+
+  subgraph persistence["Persistence"]
+    db["SQLite by default<br/>Managed PostgreSQL optional"]
+    files["Persistent volume<br/>Database · knowledge uploads · secret key"]
+  end
+  server --> db
+  resolve --> db
+  functions -->|"search_knowledge"| db
+  db -. "SQLite data" .-> files
+
+  stt --> azure["Azure Speech STT"]
+  llm --> llmProvider["Configured LLM provider"]
+  tts --> ttsProvider["Azure Speech / ElevenLabs"]
+  functions -. "MCP tools" .-> mcp["Configured MCP servers"]
+  server -->|"upload and ingest"| files
+  session -. "tracing and metrics" .-> langfuse["Langfuse"]
+```
+
+The SPA, REST API, and voice WebSockets are served from one FastAPI container.
+Each WebSocket connection creates an isolated `VoiceSession`; agent settings and
+encrypted provider credentials are loaded when the session starts. Barge-in
+cancels generation and truncates assistant history to audio already heard, while
+async tool calls continue and return their results to the conversation.
+
 ## Local development (split mode)
 
 Backend:
